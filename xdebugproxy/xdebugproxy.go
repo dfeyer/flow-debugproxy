@@ -9,20 +9,23 @@ import (
 	"github.com/dfeyer/flow-debugproxy/logger"
 	"github.com/dfeyer/flow-debugproxy/pathmapping"
 
+	"bytes"
 	"fmt"
 	"io"
 	"net"
-	"bytes"
 	"strconv"
 )
 
 const h = "%s"
 
+type XDebugProcessorPluginFactory interface {
+	Create(c *config.Config, l *logger.Logger, m *pathmapping.PathMapping) XDebugProcessorPlugin
+}
+
 // XDebugProcessorPlugin process message in xDebug protocol
 type XDebugProcessorPlugin interface {
-	Initialize(c *config.Config, l *logger.Logger, m *pathmapping.PathMapping)
-	ApplyMappingToTextProtocol(message []byte) []byte
-	ApplyMappingToXML(message []byte) []byte
+	ApplyMappingToTextProtocol(message []byte) ([]byte, error)
+	ApplyMappingToXML(message []byte) ([]byte, error)
 }
 
 // Proxy represents a pair of connections and their state
@@ -60,7 +63,7 @@ func (p *Proxy) Start() {
 	defer close(p.pipeErrors)
 
 	// display both ends
-	p.log("Opened %s >>> %s", p.Lconn.RemoteAddr().String(), p.rconn.RemoteAddr().String())
+	p.log("Opened %s >>> %s -- context %s", p.Lconn.RemoteAddr().String(), p.rconn.RemoteAddr().String(), p.Config.Context)
 	// bidirectional copy
 	go p.pipe(p.Lconn, p.rconn)
 	go p.pipe(p.rconn, p.Lconn)
@@ -135,18 +138,30 @@ func (p *Proxy) pipe(src, dst *net.TCPConn) {
 		}
 		// extract command name
 		if isFromDebugger {
-			b = p.PathMapper.ApplyMappingToXML(b)
+			b, err = p.PathMapper.ApplyMappingToXML(b)
+			if p.handleError(err, dst) {
+				return
+			}
 			// post processors
 			for _, d := range p.postProcessors {
 				processor = d
-				b = processor.ApplyMappingToXML(b)
+				b, err = processor.ApplyMappingToXML(b)
+				if p.handleError(err, dst) {
+					return
+				}
 			}
 		} else {
-			b = p.PathMapper.ApplyMappingToTextProtocol(b)
+			b, err = p.PathMapper.ApplyMappingToTextProtocol(b)
+			if p.handleError(err, dst) {
+				return
+			}
 			// post processors
 			for _, d := range p.postProcessors {
 				processor = d
-				b = processor.ApplyMappingToTextProtocol(b)
+				b, err = processor.ApplyMappingToTextProtocol(b)
+				if p.handleError(err, dst) {
+					return
+				}
 			}
 		}
 

@@ -6,19 +6,19 @@ package flowpathmapper
 
 import (
 	"github.com/dfeyer/flow-debugproxy/config"
-	"github.com/dfeyer/flow-debugproxy/errorhandler"
 	"github.com/dfeyer/flow-debugproxy/logger"
 	"github.com/dfeyer/flow-debugproxy/pathmapperfactory"
 	"github.com/dfeyer/flow-debugproxy/pathmapping"
+	"github.com/dfeyer/flow-debugproxy/xdebugproxy"
 
 	"bytes"
 	"fmt"
 	"io/ioutil"
 	"os"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
-	"runtime"
 )
 
 const (
@@ -28,16 +28,17 @@ const (
 )
 
 var (
-	regexpPhpFile         = regexp.MustCompile(`(?://)?(/[^ ]*\.php)`)
-	regexpFilename__Win   = regexp.MustCompile(`filename=["]?file:///(\S+)/Data/Temporary/.+?/Cache/Code/Flow_Object_Classes/([^"]*)\.php`)
-	regexpFilename__Unix  = regexp.MustCompile(`filename=["]?file://(\S+)/Data/Temporary/.+?/Cache/Code/Flow_Object_Classes/([^"]*)\.php`)
-	regexpPathAndFilename = regexp.MustCompile(`(?m)^# PathAndFilename: (.*)$`)
-	regexpPackageClass    = regexp.MustCompile(`(.*?)/Packages/[^/]*/(.*?)/Classes/(.*).php`)
-	regexpDot             = regexp.MustCompile(`[\./]`)
+	regexpPhpFile                  = regexp.MustCompile(`(?://)?(/[^ ]*\.php)`)
+	regexpFilename__Win            = regexp.MustCompile(`filename=["]?file:///(\S+)/Data/Temporary/.+?/Cache/Code/Flow_Object_Classes/([^"]*)\.php`)
+	regexpFilename__Unix           = regexp.MustCompile(`filename=["]?file://(\S+)/Data/Temporary/.+?/Cache/Code/Flow_Object_Classes/([^"]*)\.php`)
+	regexpPathAndFilename          = regexp.MustCompile(`(?m)^# PathAndFilename: (.*)$`)
+	regexpPackageClass             = regexp.MustCompile(`(.*?)/Packages/[^/]*/(.*?)/Classes/(.*).php`)
+	regexpDistributionPackageClass = regexp.MustCompile(`(.*?)/DistributionPackages/(.*?)/Classes/(.*).php`)
+	regexpDot                      = regexp.MustCompile(`[\./]`)
 )
 
 func init() {
-	p := &PathMapper{}
+	p := &PathMapperFactory{}
 	pathmapperfactory.Register(framework, p)
 }
 
@@ -48,6 +49,16 @@ func regexpFilename() *regexp.Regexp {
 	return regexpFilename__Unix
 }
 
+type PathMapperFactory struct{}
+
+func (p *PathMapperFactory) Create(c *config.Config, l *logger.Logger, m *pathmapping.PathMapping) xdebugproxy.XDebugProcessorPlugin {
+	return &PathMapper{
+		config:      c,
+		logger:      l,
+		pathMapping: m,
+	}
+}
+
 // PathMapper handle the mapping between real code and proxy
 type PathMapper struct {
 	config      *config.Config
@@ -55,32 +66,27 @@ type PathMapper struct {
 	pathMapping *pathmapping.PathMapping
 }
 
-// Initialize the path mapper dependencies
-func (p *PathMapper) Initialize(c *config.Config, l *logger.Logger, m *pathmapping.PathMapping) {
-	p.config = c
-	p.logger = l
-	p.pathMapping = m
-}
-
 // ApplyMappingToTextProtocol change file path in xDebug text protocol
-func (p *PathMapper) ApplyMappingToTextProtocol(message []byte) []byte {
-	return p.doTextPathMapping(message)
+func (p *PathMapper) ApplyMappingToTextProtocol(message []byte) ([]byte, error) {
+	return p.doTextPathMapping(message), nil
 }
 
 // ApplyMappingToXML change file path in xDebug XML protocol
-func (p *PathMapper) ApplyMappingToXML(message []byte) []byte {
+func (p *PathMapper) ApplyMappingToXML(message []byte) ([]byte, error) {
 	message = p.doXMLPathMapping(message)
 
 	// update xml length count
 	s := strings.Split(string(message), "\x00")
 	i, err := strconv.Atoi(s[0])
-	errorhandler.PanicHandling(err, p.logger)
+	if err != nil {
+		return nil, err
+	}
 	l := len(s[1])
 	if i != l {
 		message = bytes.Replace(message, []byte(strconv.Itoa(i)), []byte(strconv.Itoa(l)), 1)
 	}
 
-	return message
+	return message, nil
 }
 
 func (p *PathMapper) doTextPathMapping(message []byte) []byte {
@@ -88,7 +94,7 @@ func (p *PathMapper) doTextPathMapping(message []byte) []byte {
 	for _, match := range regexpPhpFile.FindAllStringSubmatch(string(message), -1) {
 		originalPath := match[1]
 		if runtime.GOOS == "windows" {
-			originalPath = strings.Replace(originalPath,"//","", 1)
+			originalPath = strings.Replace(originalPath, "//", "", 1)
 		}
 		path := p.mapPath(originalPath)
 		p.logger.Debug("doTextPathMapping %s >>> %s", path, originalPath)
@@ -107,7 +113,9 @@ func (p *PathMapper) getCachePath(base, filename string) string {
 	context := p.config.Context
 	if strings.Contains(context, "/") {
 		contextParts := strings.Split(context, "/")
-		contextParts[1] = "SubContext" + contextParts[1]
+		for i := 1; i < len(contextParts); i++ {
+			contextParts[i] = "SubContext" + contextParts[i]
+		}
 		context = strings.Join(contextParts, "/")
 	}
 	cachePath = strings.Replace(cachePath, "@context@", context, 1)
@@ -148,16 +156,23 @@ func (p *PathMapper) getRealFilename(path string) string {
 }
 
 func (p *PathMapper) mapPath(originalPath string) string {
-	if strings.Contains(originalPath, "/Packages/") {
+	if strings.Contains(originalPath, "/Packages/") ||
+		strings.Contains(originalPath, "/DistributionPackages/") {
 		p.logger.Debug("Path %s is a Flow Package file", originalPath)
-		cachePath := p.getCachePath(p.buildClassNameFromPath(originalPath))
+		basePath, className, err := pathToClassPath(originalPath)
+		if err != nil {
+			p.logger.Warn(err.Error())
+			return originalPath
+		}
+		cachePath := p.getCachePath(basePath, className)
 		realPath := p.getRealFilename(cachePath)
-		var err error
 		if len(p.config.LocalRoot) == 0 {
 			_, err = os.Stat(realPath)
 		}
 		if err == nil {
 			return p.setPathMapping(realPath, originalPath)
+		} else if p.config.Debug {
+			p.logger.Debug("Path %s not found on disk, return original path", realPath)
 		}
 	}
 
@@ -183,7 +198,10 @@ func (p *PathMapper) readOriginalPathFromCache(path, basePath string) string {
 	}
 	p.logger.Debug("readOriginalPathFromCache %s", localPath)
 	dat, err := ioutil.ReadFile(localPath)
-	errorhandler.PanicHandling(err, p.logger)
+	if err != nil {
+		p.logger.Warn(err.Error())
+		return localPath
+	}
 	match := regexpPathAndFilename.FindStringSubmatch(string(dat))
 	if len(match) == 2 {
 		originalPath := match[1]
@@ -200,23 +218,16 @@ func (p *PathMapper) readOriginalPathFromCache(path, basePath string) string {
 	return path
 }
 
-func (p *PathMapper) buildClassNameFromPath(path string) (string, string) {
-	basePath, className := pathToClassPath(path)
-	if className == "" {
-		// Other (vendor) packages, todo add support for vendor package with Flow proxy class
-		p.logger.Warn(h, "Vendor package detected")
-		p.logger.Warn("Class mapping not supported currently for path: %s, \n", path)
-	}
-	return basePath, className
-}
-
 // Convert absolute path to class path (internal use only)
-func pathToClassPath(path string) (string, string) {
+func pathToClassPath(path string) (string, string, error) {
 	var (
 		basePath  string
 		classPath string
 	)
 	match := regexpPackageClass.FindStringSubmatch(path)
+	if len(match) != 4 {
+		match = regexpDistributionPackageClass.FindStringSubmatch(path)
+	}
 	if len(match) == 4 {
 		// Flow standard packages
 		packagePath := regexpDot.ReplaceAllString(match[2], "/")
@@ -228,9 +239,7 @@ func pathToClassPath(path string) (string, string) {
 		basePath = match[1]
 		classPath = regexpDot.ReplaceAllString(classPath, "_")
 	} else {
-		// Other (vendor) packages, todo add support for vendor package with Flow proxy class
-		basePath = path
-		classPath = ""
+		return "", "", fmt.Errorf("path %s does not match known class path patterns, may be an (unsupported) vendor package", path)
 	}
-	return basePath, classPath
+	return basePath, classPath, nil
 }
